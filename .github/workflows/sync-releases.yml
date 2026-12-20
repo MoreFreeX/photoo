@@ -1,0 +1,122 @@
+name: sync-releases
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-releases
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream tags and releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: xigua222/photoo
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/release-sync"
+          mkdir -p "$WORK"
+          echo "==> upstream=${UPSTREAM} repo=${REPO}"
+
+          # ---------- 1. 同步上游 tags 到 fork ----------
+          git remote remove upstream >/dev/null 2>&1 || true
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch upstream --tags --force --quiet
+
+          while read -r tag; do
+            if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+              continue
+            fi
+            echo "推送 tag: ${tag}"
+            git push origin "refs/tags/${tag}" || echo "tag ${tag} 推送失败，跳过"
+          done < <(git tag -l)
+
+          # ---------- 2. 拉取上游 release 列表 ----------
+          : > "$WORK/releases.ndjson"
+          page=1
+          while :; do
+            out="$(gh api "repos/${UPSTREAM}/releases?per_page=100&page=${page}")"
+            n="$(jq 'length' <<< "$out")"
+            if [ "$n" -eq 0 ]; then break; fi
+            jq -c '.[]' <<< "$out" >> "$WORK/releases.ndjson"
+            page=$((page+1))
+          done
+          echo "上游 release 数量: $(wc -l < "$WORK/releases.ndjson")"
+
+          # ---------- 3. 逐个创建/补齐 release ----------
+          while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            tag="$(jq -r '.tag_name' <<< "$rel")"
+            raw_name="$(jq -r '.name // ""' <<< "$rel")"
+            name="${raw_name:-$tag}"
+            prerelease="$(jq -r '.prerelease' <<< "$rel")"
+            echo "==> ${tag} (${name})"
+
+            if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+              echo "  release 已存在，检查 assets"
+            else
+              jq -r '.body // ""' <<< "$rel" > "$WORK/notes.md"
+              jq -n --arg tag "$tag" --arg name "$name" --rawfile body "$WORK/notes.md" --argjson pre "$prerelease" \
+                '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: $pre, make_latest: "false"}' \
+                > "$WORK/payload.json"
+              gh api -X POST "repos/${REPO}/releases" --input "$WORK/payload.json" > /dev/null
+              echo "  已创建 release"
+            fi
+
+            dest="$WORK/assets_${tag}"
+            mkdir -p "$dest"
+            if gh release download "$tag" --repo "$UPSTREAM" --dir "$dest" >/dev/null 2>&1; then
+              existing="$(gh api "repos/${REPO}/releases/tags/${tag}" --jq '.assets[].name' 2>/dev/null || true)"
+              found=0
+              for f in "$dest"/*; do
+                [ -e "$f" ] || continue
+                b="$(basename "$f")"
+                if printf '%s\n' "$existing" | grep -Fxq -- "$b"; then
+                  echo "  asset 已存在: $b"
+                else
+                  echo "  上传 asset: $b ($(du -h "$f" | cut -f1))"
+                  gh release upload "$tag" "$f" --repo "$REPO" --clobber
+                fi
+                found=1
+              done
+              [ "$found" -eq 1 ] || echo "  上游无 assets"
+            else
+              echo "  上游无 assets 或下载失败"
+            fi
+          done < "$WORK/releases.ndjson"
+
+          # ---------- 4. 修正 latest ----------
+          latest_tag="$(gh api "repos/${UPSTREAM}/releases/latest" --jq '.tag_name' || true)"
+          if [ -n "${latest_tag:-}" ]; then
+            gh release edit "$latest_tag" --repo "$REPO" --latest >/dev/null 2>&1 || echo "设置 latest 失败（可能本地尚无该 release）"
+            echo "latest -> ${latest_tag}"
+          fi
+
+          # ---------- 5. 保活（每两个月 1 号自动提交一次，避免 60 天无活动停用 schedule） ----------
+          if [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] && [ "$(date -u +%d)" = "01" ]; then
+            mkdir -p .github
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/.sync-heartbeat
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/.sync-heartbeat
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: keep scheduled release sync alive" >/dev/null
+              git push || echo "heartbeat push 失败"
+            fi
+          fi
+          echo "完成"
